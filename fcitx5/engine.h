@@ -8,6 +8,8 @@
 #ifndef FCITX5_TTYSKK_ENGINE_H
 #define FCITX5_TTYSKK_ENGINE_H
 
+#include "gui-context.h"
+
 #include <fcitx-config/configuration.h>
 #include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/event.h>
@@ -15,6 +17,7 @@
 #include <fcitx/addoninstance.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/inputcontext.h>
+#include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/instance.h>
 
@@ -59,7 +62,7 @@ private:
     /* 入力欄に見えている文章をエンジンへ渡す (同音異義語の順序に効く)。 */
     void updateContext(InputContext *ic);
     /* 何が届いているかを記録に出す (TTYSKK_CONTEXT_LOG=1 のときだけ)。 */
-    void logContext(InputContext *ic, const SurroundingText &surrounding);
+    void logContext(InputContext *ic, const ttyskk_context::Snapshot &snapshot);
     /* モードが変わったら札と吹き出しを出し直す。 */
     void notifyModeChange(InputContext *ic);
     /* 設定ファイルを読み直してエンジンへ渡す。 */
@@ -69,6 +72,13 @@ private:
     /* いま書き出す (予約は取り消す)。 */
     void saveNow();
 
+    struct ContextProperty : InputContextProperty {
+        ttyskk_context::Freshness freshness;
+    };
+    SimpleInputContextPropertyFactory<ContextProperty> contextFactory_;
+    std::unique_ptr<HandlerTableEntry<EventHandler>> contextObserver_;
+    std::unique_ptr<HandlerTableEntry<EventHandler>> focusOutObserver_;
+    std::unique_ptr<HandlerTableEntry<EventHandler>> capabilityObserver_;
     Instance *instance_;
     /* Rust 側の変換エンジン。作れなければ nullptr で、その場合は何も横取りしない。 */
     ::TtyskkEngine *engine_ = nullptr;

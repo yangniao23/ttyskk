@@ -5,6 +5,7 @@
 #include <fcitx-utils/utf8.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputpanel.h>
+#include <fcitx/inputcontextmanager.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -105,6 +106,38 @@ void ensureConfigFile() {
         << REPOSITORY << "\n";
 }
 
+// A forwarded editing key may have changed the application even if it sent
+// no SurroundingText update. Avoid inferring text from the key itself.
+bool canEditClient(const Key &key) {
+    if (key.isModifier()) {
+        return false;
+    }
+    const auto sym = key.sym();
+    if (key.isCursorMove() || sym == FcitxKey_BackSpace ||
+        sym == FcitxKey_Delete || sym == FcitxKey_KP_Delete ||
+        sym == FcitxKey_Return || sym == FcitxKey_KP_Enter ||
+        key.check(FcitxKey_Insert, KeyState::Shift)) {
+        return true;
+    }
+    if (key.states().test(KeyState::Ctrl) &&
+        (sym == FcitxKey_a || sym == FcitxKey_A ||
+         sym == FcitxKey_v || sym == FcitxKey_V ||
+         sym == FcitxKey_x || sym == FcitxKey_X ||
+         sym == FcitxKey_y || sym == FcitxKey_Y ||
+         sym == FcitxKey_z || sym == FcitxKey_Z)) {
+        return true;
+    }
+    return !key.states().test(KeyState::Ctrl) && !key.states().test(KeyState::Alt) &&
+           !key.states().test(KeyState::Super) &&
+           Key::keySymToUnicode(sym) >= 0x20;
+}
+
+ttyskk_context::Scope contextScope() {
+    return envOr("TTYSKK_CONTEXT_SCOPE", "around") == "preceding"
+               ? ttyskk_context::Scope::Preceding
+               : ttyskk_context::Scope::Around;
+}
+
 } // namespace
 
 /* 設定画面 (歯車) に出すもの。
@@ -133,6 +166,28 @@ TtyskkEngine::TtyskkEngine(Instance *instance)
     const std::string cfg = readConfig();
     engine_ = ttyskk_new(systemJisyo().c_str(), userJisyo().c_str(),
                          cfg.empty() ? nullptr : cfg.c_str());
+    instance_->inputContextManager().registerProperty("ttyskk-context-freshness",
+                                                       &contextFactory_);
+    contextObserver_ = instance_->watchEvent(
+        EventType::InputContextSurroundingTextUpdated,
+        EventWatcherPhase::PreInputMethod, [this](Event &event) {
+            auto *ic = static_cast<SurroundingTextUpdatedEvent &>(event).inputContext();
+            ic->propertyFor(&contextFactory_)->freshness.refreshed(
+                ic->capabilityFlags());
+        });
+    focusOutObserver_ = instance_->watchEvent(
+        EventType::InputContextFocusOut, EventWatcherPhase::PreInputMethod,
+        [this](Event &event) {
+            auto *ic = static_cast<FocusOutEvent &>(event).inputContext();
+            ic->propertyFor(&contextFactory_)->freshness.invalidate();
+        });
+    capabilityObserver_ = instance_->watchEvent(
+        EventType::InputContextCapabilityChanged, EventWatcherPhase::PreInputMethod,
+        [this](Event &event) {
+            auto &change = static_cast<CapabilityChangedEvent &>(event);
+            change.inputContext()->propertyFor(&contextFactory_)
+                ->freshness.capabilitiesChanged(change.oldFlags(), change.newFlags());
+        });
 }
 
 TtyskkEngine::~TtyskkEngine() {
@@ -206,7 +261,9 @@ void TtyskkEngine::keyEvent(const InputMethodEntry &, KeyEvent &keyEvent) {
      * 見出し語を確定したうえで矢印は fcitx5 へ渡る。handled が false でも
      * 確定した文字列を見落としてはいけない。 */
     const char *commit = ttyskk_commit(engine_);
+    auto &freshness = ic->propertyFor(&contextFactory_)->freshness;
     if (commit && *commit) {
+        freshness.invalidate();
         ic->commitString(commit);
         /* 確定したということは何か覚えた見込みがある。少し置いて書き出す。 */
         scheduleSave();
@@ -216,6 +273,8 @@ void TtyskkEngine::keyEvent(const InputMethodEntry &, KeyEvent &keyEvent) {
 
     if (handled) {
         keyEvent.filterAndAccept();
+    } else if (canEditClient(keyEvent.key())) {
+        freshness.invalidate();
     }
 }
 
@@ -242,42 +301,29 @@ void TtyskkEngine::notifyModeChange(InputContext *ic) {
     instance_->showInputMethodInformation(ic);
 }
 
-/* 入力欄に見えている文章を文脈として渡す。同音異義語の順序に効く。
- *
- * 端末の ttyskk は子アプリの画面の控えを持っていて、そこから組んで渡している。GUI で
- * それにあたるのが **fcitx5 の周辺テキスト**で、カーソルはどちらも文字数で数えるので
- * (`SurroundingText::cursor()` は "offset of cursor in character") そのまま渡せる。
- *
- * **周辺テキストは子アプリが送ってこなければ無い。** GTK/Qt の入力欄は概ね送ってくる
- * が、端末エミュレータや一部のアプリは持たない。無いときは**忘れさせる** — エンジンは
- * 窓ごとに分かれていないので、渡しっぱなしにすると前の窓の話題で並べ替えてしまう。
- *
- * 打鍵のたびに渡している。端末側は画面を組み直すのが高くつくので変化を見ているが、
- * ここでは fcitx5 が持っている文字列を写すだけなので、見張る仕掛けに見合わない。 */
+/* Capability and cursor are supplied by the frontend. Never reconstruct
+ * unreported content. Keep a still-fresh snapshot across preedit-only keys,
+ * but stop reusing it after a forwarded edit or our own committed text. */
 void TtyskkEngine::updateContext(InputContext *ic) {
     if (!ttyskk_wants_context(engine_)) {
-        return; /* 設定で切ってあれば、組み立てること自体をしない */
+        ttyskk_set_context(engine_, nullptr, 0);
+        return;
     }
-    const SurroundingText &surrounding = ic->surroundingText();
-    if (surrounding.isValid()) {
-        ttyskk_set_context(engine_, surrounding.text().c_str(),
-                           surrounding.cursor());
+    const auto &freshness = ic->propertyFor(&contextFactory_)->freshness;
+    const auto snapshot = ttyskk_context::prepare(
+        ic->capabilityFlags(), ic->surroundingText(), freshness, contextScope());
+    if (snapshot.status == ttyskk_context::Status::Ready) {
+        ttyskk_set_context(engine_, snapshot.text.c_str(), snapshot.cursor);
     } else {
         ttyskk_set_context(engine_, nullptr, 0);
     }
-    logContext(ic, surrounding);
+    logContext(ic, snapshot);
 }
 
-/* 何が届いているかを見る口。`TTYSKK_CONTEXT_LOG=1` のときだけ喋る。
- *
- * **周辺テキストを送るかどうかは子アプリ次第**で、同じブラウザでも入力欄の種類や
- * 接続経路 (Wayland の text-input か、GTK の入力モジュールか) で変わる。効かないとき
- * に「文脈の効き方が悪い」のか「そもそも届いていない」のかを分けられないと、直す先が
- * 決まらない。文字数とカーソル位置を見れば、どちらかはすぐ分かる。
- *
- * **打った文章そのものが記録に出る**ので、既定では黙っている。 */
+/* TTYSKK_CONTEXT_LOG=1, only the effective context. Password, sensitive,
+ * unsupported and stale snapshots are never printed. */
 void TtyskkEngine::logContext(InputContext *ic,
-                              const SurroundingText &surrounding) {
+                              const ttyskk_context::Snapshot &snapshot) {
     static const bool enabled = [] {
         const char *v = std::getenv("TTYSKK_CONTEXT_LOG");
         return v && *v && std::string(v) != "0";
@@ -285,25 +331,28 @@ void TtyskkEngine::logContext(InputContext *ic,
     if (!enabled) {
         return;
     }
-    const bool capable =
-        ic->capabilityFlags().test(CapabilityFlag::SurroundingText);
-    if (!surrounding.isValid()) {
-        FCITX_INFO() << "ttyskk 文脈: 無し (capability=" << capable
-                     << " program=" << ic->program() << ")";
+    using ttyskk_context::Status;
+    if (snapshot.status != Status::Ready) {
+        const char *reason = "invalid";
+        switch (snapshot.status) {
+        case Status::NoSupport: reason = "no-capability"; break;
+        case Status::Sensitive: reason = "sensitive"; break;
+        case Status::AwaitingUpdate: reason = "awaiting-update"; break;
+        default: break;
+        }
+        FCITX_INFO() << "ttyskk 文脈: 無し (reason=" << reason << ")";
         return;
     }
-    /* カーソルの前後だけ出す。全部出すと長すぎて読めない。 */
-    const std::string &text = surrounding.text();
+    const std::string &text = snapshot.text;
     const size_t len = utf8::length(text);
-    const size_t cursor = std::min<size_t>(surrounding.cursor(), len);
+    const size_t cursor = snapshot.cursor;
     const size_t around = 20;
     const size_t from = cursor > around ? cursor - around : 0;
     const size_t to = std::min(len, cursor + around);
 
-    /* 文字数での切り出し。改行はそのまま出すと行が割れるので印に替える。 */
     const auto cut = [&text](size_t fromChar, size_t toChar) {
-        const int begin = utf8::ncharByteLength(text.begin(), fromChar);
-        const int end = utf8::ncharByteLength(text.begin(), toChar);
+        const auto begin = utf8::ncharByteLength(text.begin(), fromChar);
+        const auto end = utf8::ncharByteLength(text.begin(), toChar);
         if (begin < 0 || end < begin) {
             return std::string("?");
         }
@@ -405,6 +454,9 @@ void TtyskkEngine::deactivate(const InputMethodEntry &entry,
                               InputContextEvent &event) {
     /* 入力メソッドを離れるときは、待たずに書き出す。 */
     saveNow();
+    if (engine_) {
+        ttyskk_set_context(engine_, nullptr, 0);
+    }
     reset(entry, event);
 }
 
